@@ -9,10 +9,13 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 APP_NAME = "划词 & 截图翻译"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 APP_BUILD_DATE = "2026-12-31"
 DEFAULT_UPDATE_SOURCE = "https://github.com/jinluoxin559-cmd/selection-translator"
 APP_CHANGELOG = (
+    "v1.1.2 (2026-12-31)\n"
+    "• 修复在线更新确认弹窗按钮显示英文 Yes/No 的问题，统一改为中文按钮「立即更新并重启 / 稍后再说」\n"
+    "• 修复点击更新后后台替换脚本未执行、程序未自动替换与重启的问题（修正 Win32 进程创建标志并清理 PyInstaller 环境变量）\n\n"
     "v1.1.1 (2026-12-31)\n"
     "• 修复剪贴板已有旧截图时，在输入框/空白处双击或拖拽会误弹出「图译」的问题\n"
     "• 修复截图工具点击保存/复制关闭高亮框后，仍二次弹出「图译」的问题\n\n"

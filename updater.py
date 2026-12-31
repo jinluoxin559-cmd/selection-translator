@@ -513,6 +513,25 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _clean_pyinstaller_env() -> dict[str, str]:
+    """Strip PyInstaller --onefile bootloader env vars so the relaunched new .exe extracts cleanly."""
+    env = os.environ.copy()
+    meipass = getattr(sys, "_MEIPASS", "")
+    for key in list(env.keys()):
+        upper = key.upper()
+        if upper.startswith(("_MEI", "_PYI_")) or upper in ("TCL_LIBRARY", "TK_LIBRARY", "TCLLIBPATH"):
+            env.pop(key, None)
+    if meipass and "PATH" in env:
+        mei_norm = os.path.normcase(os.path.normpath(meipass))
+        parts = [
+            p
+            for p in env["PATH"].split(os.pathsep)
+            if p and os.path.normcase(os.path.normpath(p)) != mei_norm
+        ]
+        env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
 def apply_update_and_restart(new_exe_path: Path) -> tuple[bool, str]:
     """Launch a hidden UTF-8 PowerShell script to safely replace the running .exe and relaunch it."""
     ok, reason = can_self_replace_exe()
@@ -532,28 +551,49 @@ def apply_update_and_restart(new_exe_path: Path) -> tuple[bool, str]:
     except Exception:
         pass
 
-    script_path = Path(tempfile.gettempdir()) / "SelectionTranslator_apply_update.ps1"
+    staging_dir = Path(tempfile.gettempdir()) / "SelectionTranslator_update"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    script_path = staging_dir / "apply_update.ps1"
+    log_path = staging_dir / "update.log"
     pid_list_ps = ", ".join(str(p) for p in pids)
     ps_content = f"""$ErrorActionPreference = 'Stop'
 $TargetExe = {_ps_quote(str(target_exe))}
+$TargetDir = [System.IO.Path]::GetDirectoryName($TargetExe)
 $TargetName = [System.IO.Path]::GetFileNameWithoutExtension($TargetExe)
 $NewExe = {_ps_quote(str(new_exe))}
 $BackupExe = "$TargetExe.bak"
 $SelfScript = {_ps_quote(str(script_path))}
+$LogFile = {_ps_quote(str(log_path))}
 $WaitPids = @({pid_list_ps})
+
+function Write-Log([string]$msg) {{
+    try {{
+        $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'
+        Add-Content -LiteralPath $LogFile -Value "[$ts] $msg" -Encoding UTF8
+    }} catch {{}}
+}}
+
+Write-Log "Updater started: target=$TargetExe new=$NewExe wait_pids=$($WaitPids -join ',')"
+
+# Ensure no PyInstaller onefile env vars leak into the newly launched version
+Get-ChildItem Env: | Where-Object {{ $_.Name -like '_MEI*' -or $_.Name -like '_PYI_*' }} | ForEach-Object {{
+    Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
+}}
 
 foreach ($p in $WaitPids) {{
     try {{
         $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
         if ($proc -and $proc.ProcessName -ieq $TargetName) {{
+            Write-Log "Waiting for PID $p ($($proc.ProcessName)) to exit..."
             Wait-Process -Id $p -Timeout 12 -ErrorAction SilentlyContinue
         }}
     }} catch {{}}
 }}
-Start-Sleep -Milliseconds 400
+Start-Sleep -Milliseconds 500
 
 $replaced = $false
-for ($i = 0; $i -lt 30; $i++) {{
+$lastErr = ''
+for ($i = 0; $i -lt 35; $i++) {{
     try {{
         if (Test-Path -LiteralPath $BackupExe) {{
             Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue
@@ -563,8 +603,10 @@ for ($i = 0; $i -lt 30; $i++) {{
         }}
         Copy-Item -LiteralPath $NewExe -Destination $TargetExe -Force
         $replaced = $true
+        Write-Log "Replaced successfully on attempt $($i + 1)"
         break
     }} catch {{
+        $lastErr = $_.Exception.Message
         if (-not (Test-Path -LiteralPath $TargetExe) -and (Test-Path -LiteralPath $BackupExe)) {{
             try {{ Move-Item -LiteralPath $BackupExe -Destination $TargetExe -Force }} catch {{}}
         }}
@@ -575,12 +617,14 @@ for ($i = 0; $i -lt 30; $i++) {{
 if ($replaced) {{
     Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $NewExe -Force -ErrorAction SilentlyContinue
-    Start-Process -FilePath $TargetExe -ArgumentList '--updated'
+    Write-Log "Relaunching updated EXE: $TargetExe --updated"
+    Start-Process -FilePath $TargetExe -ArgumentList '--updated' -WorkingDirectory $TargetDir
 }} else {{
+    Write-Log "Replace FAILED after retries: $lastErr"
     if (-not (Test-Path -LiteralPath $TargetExe) -and (Test-Path -LiteralPath $BackupExe)) {{
         try {{ Move-Item -LiteralPath $BackupExe -Destination $TargetExe -Force }} catch {{}}
     }}
-    Start-Process -FilePath $TargetExe
+    Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir
 }}
 
 Start-Sleep -Milliseconds 300
@@ -589,7 +633,9 @@ Remove-Item -LiteralPath $SelfScript -Force -ErrorAction SilentlyContinue
     # Write with UTF-8 BOM so Windows PowerShell 5.1 reads Chinese paths accurately
     script_path.write_text(ps_content, encoding="utf-8-sig")
 
-    creation_flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
+    # CRITICAL: NEVER combine CREATE_NO_WINDOW (0x08000000) with DETACHED_PROCESS (0x00000008)!
+    # On Windows they are mutually exclusive and cause powershell.exe to exit immediately without running.
+    creation_flags = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(
         [
             "powershell.exe",
@@ -602,6 +648,8 @@ Remove-Item -LiteralPath $SelfScript -Force -ErrorAction SilentlyContinue
             str(script_path),
         ],
         creationflags=creation_flags,
+        env=_clean_pyinstaller_env(),
+        cwd=str(staging_dir),
         close_fds=True,
     )
     return True, ""

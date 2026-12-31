@@ -591,7 +591,12 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)
 
     if mutex is None:
-        QMessageBox.information(None, APP_NAME, f"{APP_NAME}已经在后台运行，请查看系统托盘图标。")
+        box = QMessageBox()
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(APP_NAME)
+        box.setText(f"{APP_NAME}已经在后台运行，请查看系统托盘图标。")
+        box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
         return 0
 
     controller = TranslatorApp(app, mutex_handle=mutex, just_updated=just_updated)

@@ -684,33 +684,53 @@ class SettingsDialog(QDialog):
         self._update_status_label.setText(f"v{ver} 下载并校验完成！")
         self._prompt_apply_downloaded(exe_path_str)
 
+    def _confirm_cn(
+        self,
+        title: str,
+        text: str,
+        accept_text: str,
+        reject_text: str,
+        icon: QMessageBox.Icon = QMessageBox.Icon.Question,
+    ) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(icon)
+        box.setWindowTitle(title)
+        box.setText(text)
+        accept_btn = box.addButton(accept_text, QMessageBox.ButtonRole.AcceptRole)
+        reject_btn = box.addButton(reject_text, QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(accept_btn)
+        box.setEscapeButton(reject_btn)
+        box.exec()
+        return box.clickedButton() == accept_btn
+
     def _prompt_apply_downloaded(self, exe_path_str: str) -> None:
         ver = self._latest_update.version if self._latest_update else "新版本"
         can_replace, reason = can_self_replace_exe()
         if not can_replace:
-            reply = QMessageBox.information(
-                self,
+            confirmed = self._confirm_cn(
                 "新版本已下载",
                 f"新版本已下载并校验完成：\n{exe_path_str}\n\n"
                 f"说明：{reason}\n是否打开下载文件所在目录？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
+                accept_text="打开所在目录",
+                reject_text="关闭",
+                icon=QMessageBox.Icon.Information,
             )
-            if reply == QMessageBox.StandardButton.Yes:
+            if confirmed:
                 try:
                     subprocess.Popen(["explorer", "/select,", str(Path(exe_path_str).resolve())])
                 except Exception:
                     os.startfile(str(Path(exe_path_str).parent))
             return
 
-        reply = QMessageBox.question(
-            self,
+        confirmed = self._confirm_cn(
             "准备应用更新",
-            f"新版本 v{ver} 已下载并校验通过。\n点击「是」将立即关闭当前程序、自动替换为新版本并重启。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
+            f"新版本 v{ver} 已下载并校验通过。\n"
+            "点击「立即更新并重启」将关闭当前程序、自动替换为新版本并重新启动。",
+            accept_text="立即更新并重启",
+            reject_text="稍后再说",
+            icon=QMessageBox.Icon.Question,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if confirmed:
             try:
                 cfg = self._collect_config()
                 if cfg.api_base and cfg.model:
