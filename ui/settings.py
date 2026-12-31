@@ -253,7 +253,7 @@ class SettingsDialog(QDialog):
         watch_form.addRow("双击选词：", self._double_click_check)
 
         self._skip_spreadsheets_check = QCheckBox(
-            "表格窗口自动禁用划词（防止企业微信文档/在线表格/Excel/WPS 残留复制虚线框）"
+            "在线文档/表格按需取词（拖选仅弹「译」、点击才复制，杜绝表格残留复制虚线框）"
         )
         watch_form.addRow("表格保护：", self._skip_spreadsheets_check)
 

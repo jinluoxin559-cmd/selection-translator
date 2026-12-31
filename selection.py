@@ -1014,6 +1014,8 @@ class SelectionWatcher(QObject):
     """Watches global mouse drag / double-click selections and screenshot-tool region drags."""
 
     text_selected = Signal(str, int, int, bool)
+    lazy_selection_ready = Signal(int, int, int)
+    lazy_text_captured = Signal(str, int, int, bool)
     screenshot_region_selected = Signal(int, int, int, int, int, int)
     outside_mouse_down = Signal(int, int)
 
@@ -1067,6 +1069,10 @@ class SelectionWatcher(QObject):
     @property
     def last_internal_clip_seq(self) -> int:
         return _LAST_RESTORE_CLIP_SEQ
+
+    @property
+    def last_phys_key_time(self) -> float:
+        return self._last_phys_key_time
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = enabled
@@ -1479,12 +1485,14 @@ class SelectionWatcher(QObject):
                 _is_spreadsheet_window(hwnd, exe, x, y)
                 or (press_pos is not None and _is_spreadsheet_window(hwnd, exe, press_pos[0], press_pos[1]))
             ):
-                _log.info(
-                    "skip spreadsheet_window exe=%s cls=%s is_dbl=%s",
-                    exe,
-                    cls_name,
-                    is_double_click,
-                )
+                if is_double_click:
+                    _log.info("skip spreadsheet_double_click exe=%s cls=%s", exe, cls_name)
+                    return
+                # In online docs / spreadsheets, NEVER auto-send Ctrl+C on drag (avoids stuck dashed copy
+                # borders on cells). Instead show the non-activating '译' button and copy ONLY if clicked!
+                if seq == self._capture_seq and self._enabled:
+                    _log.info("lazy_select_ready exe=%s cls=%s hwnd=%d", exe, cls_name, hwnd)
+                    self.lazy_selection_ready.emit(x, y, hwnd)
                 return
             # Guard against sending Ctrl+C to a completely different foreground window (which may
             # still hold an older selection) if the dragged window never activated
@@ -1638,4 +1646,111 @@ class SelectionWatcher(QObject):
                     )
             self._suppress_clip_watch_until = time.monotonic() + 0.25
             self._capture_lock.release()
+
+    def capture_on_demand(self, target_hwnd: int, anchor_x: int, anchor_y: int) -> None:
+        """Triggered ONLY when the user explicitly clicks the lazy '译' icon in an online doc/sheet."""
+        click_time = time.monotonic()
+        threading.Thread(
+            target=self._capture_on_demand_worker,
+            args=(int(target_hwnd), int(anchor_x), int(anchor_y), click_time),
+            daemon=True,
+        ).start()
+
+    def _capture_on_demand_worker(
+        self, target_hwnd: int, anchor_x: int, anchor_y: int, click_time: float
+    ) -> None:
+        # Wait briefly for mouse-up from clicking '译' to finish releasing VK_LBUTTON
+        time.sleep(0.045)
+        if self._any_mouse_btn_down and not _any_mouse_button_down():
+            self._any_mouse_btn_down = False
+        if not self._capture_lock.acquire(timeout=0.40):
+            return
+
+        t0 = time.monotonic()
+        snap: Optional[_ClipboardSnapshot] = None
+        cleared = False
+        restored = False
+        empty_seq = -1
+        exe = ""
+        cls_name = ""
+        try:
+            fg = win32gui.GetForegroundWindow()
+            if not fg:
+                return
+            _, fg_pid = win32process.GetWindowThreadProcessId(fg)
+            if fg_pid == os.getpid():
+                return
+            if target_hwnd and fg != target_hwnd:
+                # FloatingIcon has WS_EX_NOACTIVATE so fg should still be target_hwnd; abort if user switched apps
+                _log.info("lazy_skip fg_changed expected=%d actual=%d", target_hwnd, fg)
+                return
+            exe = _get_hwnd_exe_name(fg)
+            cls_name = win32gui.GetClassName(fg)
+            slow_app = exe in SLOW_COPY_EXES
+
+            def user_copied() -> bool:
+                return self._last_phys_copy_time >= click_time
+
+            self._suppress_clip_watch_until = time.monotonic() + 1.5
+            snap, empty_seq = _snapshot_and_clear_clipboard(retries=10, delay=0.015)
+            if snap is None:
+                return
+            cleared = True
+
+            sent = _send_ctrl_c(
+                is_phys_lctrl_down=self._is_phys_lctrl_down,
+                slow_app=slow_app,
+            )
+            changed = bool(sent) and self._wait_clipboard_text_simple(empty_seq, max_wait_s=0.35)
+            if not changed and slow_app:
+                time.sleep(0.05)
+                sent = _send_ctrl_c(
+                    is_phys_lctrl_down=self._is_phys_lctrl_down,
+                    slow_app=True,
+                )
+                changed = bool(sent) and self._wait_clipboard_text_simple(empty_seq, max_wait_s=0.28)
+
+            if not changed:
+                _log.info("lazy_no_clip_change exe=%s cls=%s sent=%d", exe, cls_name, sent)
+                return
+
+            time.sleep(0.020)
+            new_text, new_html, captured_seq = _read_clipboard_text_and_html_atomic(retries=10, delay=0.015)
+            if snap.has_data:
+                if not user_copied():
+                    _restore_clipboard(snap, expected_seq=captured_seq, abort_check=user_copied)
+                restored = True
+
+            rich_md = html_to_structured_markdown(new_html) if new_html else None
+            if rich_md and _html_matches_plain_text(rich_md, new_text):
+                cleaned = rich_md
+                is_rich = True
+            else:
+                cleaned = (new_text or "").strip("\r\n")
+                is_rich = False
+
+            _log.info(
+                "lazy_captured exe=%s cls=%s rich=%s text_len=%d elapsed_ms=%d",
+                exe,
+                cls_name,
+                is_rich,
+                len(cleaned),
+                int((time.monotonic() - t0) * 1000),
+            )
+            if cleaned.strip():
+                self.lazy_text_captured.emit(cleaned, anchor_x, anchor_y, is_rich)
+        finally:
+            if cleared and not restored and snap is not None and snap.has_data:
+                _restore_clipboard(snap, expected_seq=empty_seq)
+            self._suppress_clip_watch_until = time.monotonic() + 0.25
+            self._capture_lock.release()
+
+    @staticmethod
+    def _wait_clipboard_text_simple(empty_seq: int, max_wait_s: float = 0.35) -> bool:
+        deadline = time.monotonic() + max_wait_s
+        while time.monotonic() < deadline:
+            time.sleep(0.012)
+            if _GetClipboardSequenceNumber() != empty_seq and _clipboard_has_text_or_html():
+                return True
+        return False
 

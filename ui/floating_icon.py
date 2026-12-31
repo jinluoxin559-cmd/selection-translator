@@ -58,6 +58,7 @@ class FloatingIcon(QWidget):
     """Non-activating floating translate button shown near the cursor for text or screenshots."""
 
     triggered = Signal(str, QPoint, bool)
+    lazy_triggered = Signal(int, QPoint)
     image_triggered = Signal(bytes, QPoint)
     region_triggered = Signal(int, int, int, int, QPoint)
 
@@ -71,6 +72,7 @@ class FloatingIcon(QWidget):
         self._mode: str = "text"
         self._selected_text: str = ""
         self._is_rich: bool = False
+        self._lazy_target_hwnd: int = 0
         self._image_bytes: bytes = b""
         self._region_rect: tuple[int, int, int, int] | None = None
 
@@ -108,6 +110,7 @@ class FloatingIcon(QWidget):
         self._hide_timer.stop()
         self._topmost_timer.stop()
         self._selected_text = ""
+        self._lazy_target_hwnd = 0
         self._image_bytes = b""
         self._region_rect = None
         self.hide()
@@ -116,6 +119,7 @@ class FloatingIcon(QWidget):
         self._mode = "text"
         self._selected_text = text
         self._is_rich = is_rich
+        self._lazy_target_hwnd = 0
         self._image_bytes = b""
         self._region_rect = None
 
@@ -123,6 +127,24 @@ class FloatingIcon(QWidget):
         self._btn.setGeometry(2, 2, 34, 34)
         self._btn.setText("译")
         self._btn.setToolTip("点击翻译选中文本")
+        self._btn.setStyleSheet(_TEXT_BTN_STYLE)
+
+        self._position_and_show(auto_hide_ms)
+
+    def show_lazy_near_cursor(self, target_hwnd: int, auto_hide_ms: int = 3600) -> None:
+        """Show '译' without sending Ctrl+C first (used in online docs/spreadsheets so editing
+        never triggers a stuck copy border; Ctrl+C runs ONLY if the user clicks '译')."""
+        self._mode = "lazy_text"
+        self._selected_text = ""
+        self._is_rich = False
+        self._lazy_target_hwnd = int(target_hwnd)
+        self._image_bytes = b""
+        self._region_rect = None
+
+        self.setFixedSize(38, 38)
+        self._btn.setGeometry(2, 2, 34, 34)
+        self._btn.setText("译")
+        self._btn.setToolTip("点击复制并翻译当前选中内容（按需取词，不留复制虚线框）")
         self._btn.setStyleSheet(_TEXT_BTN_STYLE)
 
         self._position_and_show(auto_hide_ms)
@@ -236,6 +258,7 @@ class FloatingIcon(QWidget):
         mode = self._mode
         text = self._selected_text
         is_rich = self._is_rich
+        lazy_hwnd = self._lazy_target_hwnd
         img = self._image_bytes
         region = self._region_rect
         self.hide()
@@ -245,5 +268,7 @@ class FloatingIcon(QWidget):
             self.region_triggered.emit(l, t, r, b, anchor)
         elif mode == "image" and img:
             self.image_triggered.emit(img, anchor)
+        elif mode == "lazy_text" and lazy_hwnd:
+            self.lazy_triggered.emit(lazy_hwnd, anchor)
         elif text:
             self.triggered.emit(text, anchor, is_rich)

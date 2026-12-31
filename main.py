@@ -129,6 +129,7 @@ class TranslatorApp:
         self._own_hwnds: list[int] = [int(self._floating_icon.winId()), int(self._popup.winId())]
 
         self._floating_icon.triggered.connect(self._on_icon_triggered)
+        self._floating_icon.lazy_triggered.connect(self._on_lazy_icon_triggered)
         self._floating_icon.image_triggered.connect(self._on_image_icon_triggered)
         self._floating_icon.region_triggered.connect(self._on_region_icon_triggered)
         self._popup.open_settings_requested.connect(
@@ -141,6 +142,8 @@ class TranslatorApp:
         self._watcher.set_double_click_enabled(self._config.double_click_enabled)
         self._watcher.set_skip_spreadsheets(self._config.skip_spreadsheets)
         self._watcher.text_selected.connect(self._on_text_selected)
+        self._watcher.lazy_selection_ready.connect(self._on_lazy_selection_ready)
+        self._watcher.lazy_text_captured.connect(self._on_lazy_text_captured)
         self._watcher.screenshot_region_selected.connect(self._on_screenshot_region_selected)
         self._watcher.outside_mouse_down.connect(self._on_outside_mouse_down)
 
@@ -263,6 +266,21 @@ class TranslatorApp:
         self._icon_shown_at = time.monotonic()
         self._floating_icon.show_near_cursor(text, auto_hide_ms=self._config.auto_hide_icon_ms, is_rich=is_rich)
 
+    def _on_lazy_selection_ready(self, _x: int, _y: int, target_hwnd: int) -> None:
+        if not self._config.enabled:
+            return
+        self._icon_shown_at = time.monotonic()
+        self._floating_icon.show_lazy_near_cursor(
+            target_hwnd,
+            auto_hide_ms=min(self._config.auto_hide_icon_ms, 3800),
+        )
+
+    def _on_lazy_icon_triggered(self, target_hwnd: int, anchor: QPoint) -> None:
+        self._watcher.capture_on_demand(target_hwnd, anchor.x(), anchor.y())
+
+    def _on_lazy_text_captured(self, text: str, ax: int, ay: int, is_rich: bool) -> None:
+        self._popup.translate_text(text, anchor=QPoint(ax, ay), is_rich=is_rich)
+
     def _refresh_region_session_state(self, x: Optional[int] = None, y: Optional[int] = None) -> None:
         """Track interactive screenshot highlight-box lifecycle so saving/copying a screenshot
         never pops up a duplicate '图译' icon after the highlight box has already disappeared."""
@@ -289,6 +307,14 @@ class TranslatorApp:
         return self._region_session_active or (time.monotonic() < self._suppress_post_region_clip_until)
 
     def _poll_clipboard_sequence(self) -> None:
+        # Immediately dismiss lazy '译' icon if user starts typing in an online doc / spreadsheet cell
+        if (
+            self._floating_icon.isVisible()
+            and self._floating_icon.current_mode == "lazy_text"
+            and self._watcher.last_phys_key_time > self._icon_shown_at
+        ):
+            self._floating_icon.clear_and_hide()
+
         if not self._config.screenshot_watch_enabled:
             return
         self._refresh_region_session_state()
@@ -387,7 +413,7 @@ class TranslatorApp:
         if self._config.screenshot_watch_enabled:
             self._refresh_region_session_state(x, y)
         if self._floating_icon.isVisible():
-            if self._floating_icon.current_mode in ("text", "region"):
+            if self._floating_icon.current_mode in ("text", "lazy_text", "region"):
                 self._floating_icon.clear_and_hide()
             elif time.monotonic() - self._icon_shown_at > 0.35:
                 self._floating_icon.clear_and_hide()
