@@ -246,8 +246,16 @@ class SettingsDialog(QDialog):
         watch_form.setSpacing(10)
         watch_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
-        self._enabled_check = QCheckBox("启用划词监听（拖拽或双击选词后在鼠标旁弹出「译」）")
+        self._enabled_check = QCheckBox("启用划词监听（拖拽选词后在鼠标旁弹出「译」）")
         watch_form.addRow("划词翻译：", self._enabled_check)
+
+        self._double_click_check = QCheckBox("允许双击选词触发（拖拽选词始终可用）")
+        watch_form.addRow("双击选词：", self._double_click_check)
+
+        self._skip_spreadsheets_check = QCheckBox(
+            "表格窗口自动禁用划词（防止企业微信文档/在线表格/Excel/WPS 残留复制虚线框）"
+        )
+        watch_form.addRow("表格保护：", self._skip_spreadsheets_check)
 
         self._screenshot_check = QCheckBox("启用截图自动提示（兼容 Snipaste / 微信 / 企业微信 / 系统截图）")
         watch_form.addRow("截图翻译：", self._screenshot_check)
@@ -509,6 +517,8 @@ class SettingsDialog(QDialog):
 
         self._hide_spin.setValue(cfg.auto_hide_icon_ms)
         self._enabled_check.setChecked(cfg.enabled)
+        self._double_click_check.setChecked(cfg.double_click_enabled)
+        self._skip_spreadsheets_check.setChecked(cfg.skip_spreadsheets)
         self._screenshot_check.setChecked(cfg.screenshot_watch_enabled)
         self._autostart_check.setChecked(is_autostart_enabled())
         self._auto_check_update_check.setChecked(cfg.auto_check_update)
@@ -554,6 +564,8 @@ class SettingsDialog(QDialog):
             system_prompt=self._prompt_edit.toPlainText().strip() or DEFAULT_SYSTEM_PROMPT,
             enabled=self._enabled_check.isChecked(),
             screenshot_watch_enabled=self._screenshot_check.isChecked(),
+            double_click_enabled=self._double_click_check.isChecked(),
+            skip_spreadsheets=self._skip_spreadsheets_check.isChecked(),
             auto_hide_icon_ms=self._hide_spin.value(),
             max_chars=self._config.max_chars,
             timeout=self._config.timeout,

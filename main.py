@@ -138,6 +138,8 @@ class TranslatorApp:
         self._watcher = SelectionWatcher(is_own_point=self._is_own_window_point)
         self._watcher.set_enabled(self._config.enabled)
         self._watcher.set_screenshot_enabled(self._config.screenshot_watch_enabled)
+        self._watcher.set_double_click_enabled(self._config.double_click_enabled)
+        self._watcher.set_skip_spreadsheets(self._config.skip_spreadsheets)
         self._watcher.text_selected.connect(self._on_text_selected)
         self._watcher.screenshot_region_selected.connect(self._on_screenshot_region_selected)
         self._watcher.outside_mouse_down.connect(self._on_outside_mouse_down)
@@ -242,25 +244,17 @@ class TranslatorApp:
         self._tray.show()
 
     def _is_own_window_point(self, x: int, y: int) -> bool:
-        """Pure-Win32 thread-safe hit test safe to call from the WH_MOUSE_LL hook thread."""
+        """Ultra-fast same-process hit test safe to call synchronously inside WH_MOUSE_LL.
+        NEVER calls cross-process WindowFromPoint (which sends WM_NCHITTEST and stalls mouse clicks)."""
         for hwnd in list(self._own_hwnds):
             try:
-                if not hwnd or not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+                if not hwnd or not win32gui.IsWindowVisible(hwnd):
                     continue
                 left, top, right, bottom = win32gui.GetWindowRect(hwnd)
                 if left <= x <= right and top <= y <= bottom:
                     return True
             except Exception:
                 continue
-        # Also catch QComboBox dropdowns, QMessageBox, QFileDialog, and tray QMenu owned by our process
-        try:
-            pt_hwnd = win32gui.WindowFromPoint((int(x), int(y)))
-            if pt_hwnd:
-                _, pt_pid = win32process.GetWindowThreadProcessId(pt_hwnd)
-                if pt_pid == self._own_pid:
-                    return True
-        except Exception:
-            pass
         return False
 
     def _on_text_selected(self, text: str, _x: int, _y: int, is_rich: bool) -> None:
@@ -390,7 +384,8 @@ class TranslatorApp:
             return
         # Record if the click lands on an active interactive screenshot overlay (e.g. Copy/Save/✓ button)
         # BEFORE the overlay processes mouse-up and writes to clipboard.
-        self._refresh_region_session_state(x, y)
+        if self._config.screenshot_watch_enabled:
+            self._refresh_region_session_state(x, y)
         if self._floating_icon.isVisible():
             if self._floating_icon.current_mode in ("text", "region"):
                 self._floating_icon.clear_and_hide()
@@ -556,6 +551,8 @@ class TranslatorApp:
         self._config = new_cfg
         self._watcher.set_enabled(new_cfg.enabled)
         self._watcher.set_screenshot_enabled(new_cfg.screenshot_watch_enabled)
+        self._watcher.set_double_click_enabled(new_cfg.double_click_enabled)
+        self._watcher.set_skip_spreadsheets(new_cfg.skip_spreadsheets)
         if not new_cfg.enabled and not new_cfg.screenshot_watch_enabled:
             self._floating_icon.clear_and_hide()
         elif new_cfg.enabled and not old_enabled:

@@ -9,10 +9,15 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 APP_NAME = "划词 & 截图翻译"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 APP_BUILD_DATE = "2026-12-31"
 DEFAULT_UPDATE_SOURCE = "https://github.com/jinluoxin559-cmd/selection-translator"
 APP_CHANGELOG = (
+    "v1.1.3 (2026-12-31)\n"
+    "• 彻底移除全局鼠标钩子中的跨进程 WindowFromPoint 调用并改为无阻塞异步队列，修复偶现鼠标点击卡顿/异常\n"
+    "• 优化模拟 Ctrl+C 按键窗口并检测鼠标按键状态，避免与快速点击撞车变成 Ctrl+点击\n"
+    "• 提高微抖防误触拖拽阈值（14px），并在企业微信在线文档/表格、Excel、WPS 表格与浏览器在线表格中默认禁用自动划词 Ctrl+C，彻底消除蓝色复制虚线框残留\n"
+    "• 设置页新增「允许双击选词触发」与「表格窗口自动禁用划词」开关\n\n"
     "v1.1.2 (2026-12-31)\n"
     "• 修复在线更新确认弹窗按钮显示英文 Yes/No 的问题，统一改为中文按钮「立即更新并重启 / 稍后再说」\n"
     "• 修复点击更新后后台替换脚本未执行、程序未自动替换与重启的问题（修正 Win32 进程创建标志并清理 PyInstaller 环境变量）\n\n"
@@ -164,6 +169,8 @@ class AppConfig:
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     enabled: bool = True
     screenshot_watch_enabled: bool = True
+    double_click_enabled: bool = True
+    skip_spreadsheets: bool = True
     auto_hide_icon_ms: int = 4500
     max_chars: int = 4000
     timeout: int = 30

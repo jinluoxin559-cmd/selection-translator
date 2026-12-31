@@ -4,6 +4,7 @@ import ctypes
 import logging
 import math
 import os
+import queue
 import re
 import struct
 import sys
@@ -65,6 +66,8 @@ IGNORED_WINDOW_CLASSES = {
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+VK_MBUTTON = 0x04
 VK_SHIFT = 0x10
 VK_CONTROL = 0x11
 VK_MENU = 0x12
@@ -102,6 +105,26 @@ SLOW_COPY_EXES = {
     "excel.exe",
     "powerpnt.exe",
 }
+
+# Spreadsheet apps/windows where dragging or double-clicking selects cells (not prose text);
+# sending synthetic Ctrl+C leaves a persistent blue dashed copy border across cells.
+SPREADSHEET_EXES = {
+    "excel.exe",
+    "et.exe",
+}
+SPREADSHEET_TITLE_KEYWORDS = (
+    "企业微信-文档",
+    "表格",
+    "多维表",
+    "电子表",
+    "google sheets",
+    "smartsheet",
+    "excel",
+    "wps 表格",
+    ".xlsx",
+    ".xls",
+    ".csv",
+)
 
 # Normal apps that should never be misclassified as fullscreen screenshot overlays
 NON_SCREENSHOT_EXES = {
@@ -227,31 +250,39 @@ def _is_ctrl_alt_win_down() -> bool:
     )
 
 
+def _any_mouse_button_down() -> bool:
+    return bool(
+        (_GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+        or (_GetAsyncKeyState(VK_RBUTTON) & 0x8000)
+        or (_GetAsyncKeyState(VK_MBUTTON) & 0x8000)
+    )
+
+
 def _wait_modifiers_released(
     max_wait: float = 0.12,
     abort_check: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    """Abort immediately on Ctrl/Alt/Win (active user shortcut); wait briefly for Shift/LButton."""
+    """Abort immediately on Ctrl/Alt/Win/mouse buttons (active shortcut or click); wait briefly for Shift."""
     deadline = time.monotonic() + max_wait
     while True:
         if abort_check and abort_check():
             return False
-        if _is_ctrl_alt_win_down():
+        if _is_ctrl_alt_win_down() or _any_mouse_button_down():
             return False
         shift_down = bool(_GetAsyncKeyState(VK_SHIFT) & 0x8000)
-        lbtn_down = bool(_GetAsyncKeyState(VK_LBUTTON) & 0x8000)
-        if not shift_down and not lbtn_down:
+        if not shift_down:
             return True
         if time.monotonic() >= deadline:
             return False
-        time.sleep(0.015)
+        time.sleep(0.012)
 
 
 def _send_ctrl_c(
     abort_check: Optional[Callable[[], bool]] = None,
     is_phys_lctrl_down: Optional[Callable[[], bool]] = None,
+    slow_app: bool = False,
 ) -> int:
-    """Send Ctrl+C with hardware scan codes while never releasing a user's physically held Ctrl."""
+    """Send Ctrl+C tightly so VK_LCONTROL is held minimally and never breaks user Ctrl or mouse clicks."""
     if abort_check and abort_check():
         return 0
     if not _wait_modifiers_released(abort_check=abort_check):
@@ -259,6 +290,7 @@ def _send_ctrl_c(
     if abort_check and abort_check():
         return 0
 
+    d1, d2, d3 = (0.016, 0.020, 0.012) if slow_app else (0.008, 0.010, 0.006)
     sent = 0
     ctrl_injected = False
     try:
@@ -267,13 +299,13 @@ def _send_ctrl_c(
         ctrl_injected = bool(r)
         if not ctrl_injected:
             return 0
-        time.sleep(0.018)
-        if abort_check and abort_check():
+        time.sleep(d1)
+        if (abort_check and abort_check()) or _any_mouse_button_down():
             return 0
         sent += _send_key_event(VK_C, key_up=False)
-        time.sleep(0.022)
+        time.sleep(d2)
         sent += _send_key_event(VK_C, key_up=True)
-        time.sleep(0.015)
+        time.sleep(d3)
         if not (is_phys_lctrl_down and is_phys_lctrl_down()):
             sent += _send_key_event(VK_LCONTROL, key_up=True)
         ctrl_injected = False
@@ -310,6 +342,56 @@ def _get_hwnd_exe_name(hwnd: int) -> str:
     return ""
 
 
+def _hwnd_matches_spreadsheet(hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    try:
+        title = (win32gui.GetWindowText(hwnd) or "").lower()
+        cls = (win32gui.GetClassName(hwnd) or "").lower()
+        for text in (title, cls):
+            if text and any(k in text for k in SPREADSHEET_TITLE_KEYWORDS):
+                return True
+        if "wedochost" in cls or "企业微信-文档" in cls:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_spreadsheet_window(
+    hwnd: int,
+    exe: str,
+    x: Optional[int] = None,
+    y: Optional[int] = None,
+) -> bool:
+    """Detect desktop spreadsheets AND embedded online spreadsheets (e.g. WeWork embedded
+    'WXworkWindow - 企业微信-文档' child pane, pop-out '企业微信-文档', and browser sheet tabs)."""
+    if exe in SPREADSHEET_EXES:
+        return True
+    if _hwnd_matches_spreadsheet(hwnd):
+        return True
+    # Check root owner (catches transient dropdowns/menus spawned by 企业微信-文档 like Qt51517QWindowToolSaveBits)
+    try:
+        root_owner = int(_GetAncestor(hwnd, _GA_ROOTOWNER))
+        if root_owner and root_owner != hwnd and _hwnd_matches_spreadsheet(root_owner):
+            return True
+    except Exception:
+        pass
+    # Walk the parent chain from the cursor hit point (catches embedded WeWork Docs/Sheets inside WeWorkWindow!)
+    if x is not None and y is not None:
+        try:
+            cur = win32gui.WindowFromPoint((int(x), int(y)))
+            seen: set[int] = set()
+            while cur and cur not in seen and len(seen) < 32:
+                seen.add(cur)
+                if _hwnd_matches_spreadsheet(cur):
+                    return True
+                cur = win32gui.GetParent(cur)
+        except Exception:
+            pass
+    return False
+
+
 def _is_fullscreen_topmost_overlay(hwnd: int) -> bool:
     """Universal detector for screenshot overlays (WeChat Alt+A, QQ, Feishu, DingTalk, Win+Shift+S, etc.)."""
     try:
@@ -341,6 +423,7 @@ def _is_fullscreen_topmost_overlay(hwnd: int) -> bool:
 
 
 _GA_ROOT = 2
+_GA_ROOTOWNER = 3
 _GetAncestor = _user32.GetAncestor
 _GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 _GetAncestor.restype = wintypes.HWND
@@ -939,11 +1022,19 @@ class SelectionWatcher(QObject):
         self._is_own_point = is_own_point
         self._enabled = True
         self._screenshot_enabled = True
+        self._double_click_enabled = True
+        self._skip_spreadsheets = True
         self._listener: Optional[mouse.Listener] = None
         self._kb_listener: Optional[keyboard.Listener] = None
         self._hook_lock = threading.Lock()
         self._capture_lock = threading.Lock()
         self._capture_seq = 0
+        self._any_mouse_btn_down: bool = False
+
+        # Offload ALL mouse click processing off the synchronous WH_MOUSE_LL hook thread
+        self._mouse_event_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._mouse_worker = threading.Thread(target=self._mouse_event_loop, daemon=True)
+        self._mouse_worker.start()
 
         # Physical keyboard state tracked via WH_KEYBOARD_LL (ignoring our own injected events)
         self._phys_lctrl_down: bool = False
@@ -982,6 +1073,12 @@ class SelectionWatcher(QObject):
 
     def set_screenshot_enabled(self, enabled: bool) -> None:
         self._screenshot_enabled = enabled
+
+    def set_double_click_enabled(self, enabled: bool) -> None:
+        self._double_click_enabled = enabled
+
+    def set_skip_spreadsheets(self, enabled: bool) -> None:
+        self._skip_spreadsheets = enabled
 
     def _is_phys_lctrl_down(self) -> bool:
         return self._phys_lctrl_down
@@ -1075,6 +1172,7 @@ class SelectionWatcher(QObject):
                 self._kb_listener = None
             self._phys_lctrl_down = False
             self._phys_rctrl_down = False
+            self._any_mouse_btn_down = False
 
     def restart(self) -> None:
         self.stop()
@@ -1126,16 +1224,36 @@ class SelectionWatcher(QObject):
         self._last_hook_event_time = time.monotonic()
 
     def _on_click(self, x: int, y: int, button: mouse.Button, pressed: bool) -> None:
+        """Runs synchronously inside Windows WH_MOUSE_LL — MUST return in microseconds with zero
+        cross-process Win32 calls, zero Qt signal locks, and zero thread spawns."""
         now = time.monotonic()
         self._last_hook_event_time = now
+        if button in (mouse.Button.left, mouse.Button.right, mouse.Button.middle):
+            self._any_mouse_btn_down = bool(pressed)
 
+        own = self._is_own_point(x, y)
+        if pressed and not own:
+            # Immediately preempt any pending/in-flight synthetic Ctrl+C before a new click arrives
+            self._capture_seq += 1
+
+        self._mouse_event_queue.put_nowait((x, y, button, pressed, own, now))
+
+    def _mouse_event_loop(self) -> None:
+        while True:
+            try:
+                x, y, button, pressed, own, now = self._mouse_event_queue.get()
+                self._process_mouse_event(x, y, button, pressed, own, now)
+            except Exception:
+                pass
+
+    def _process_mouse_event(
+        self, x: int, y: int, button: mouse.Button, pressed: bool, own: bool, now: float
+    ) -> None:
         if pressed:
-            if self._is_own_point(x, y):
+            if own:
                 # Never treat clicks/drags inside our own popup/icon/resize grip as text selection
                 self._press_pos = None
                 return
-            # Any new outside mouse-down (including right-click -> Copy or triple-click) cancels pending capture
-            self._capture_seq += 1
             self.outside_mouse_down.emit(x, y)
 
             # Right-click cancels Snipaste/WeChat screenshot mode -> clear cached selection rect
@@ -1152,7 +1270,7 @@ class SelectionWatcher(QObject):
         if button != mouse.Button.left or (not self._enabled and not self._screenshot_enabled):
             return
 
-        if self._is_own_point(x, y):
+        if own:
             self._press_pos = None
             return
 
@@ -1164,10 +1282,12 @@ class SelectionWatcher(QObject):
         if press_pos is not None:
             dist = math.hypot(x - press_pos[0], y - press_pos[1])
             elapsed = now - press_time
-            if dist >= 8 and elapsed < 60.0:
+            # Require >= 14px drag (and either >= 45ms or >= 22px) so rapid cell clicking with slight
+            # mouse jitter in spreadsheets never accidentally triggers synthetic Ctrl+C
+            if dist >= 14 and elapsed < 60.0 and (elapsed >= 0.045 or dist >= 22):
                 is_drag = True
 
-        if not is_drag and self._last_release_pos is not None:
+        if not is_drag and self._double_click_enabled and self._last_release_pos is not None:
             click_dist = math.hypot(x - self._last_release_pos[0], y - self._last_release_pos[1])
             click_gap = now - self._last_release_time
             if click_dist <= 6 and click_gap <= 0.42:
@@ -1272,7 +1392,7 @@ class SelectionWatcher(QObject):
 
         self._active_shot_rect = None
         if self._enabled and (is_drag or is_double_click):
-            self._capture_selected_text(seq, press_pos, x, y, release_time)
+            self._capture_selected_text(seq, press_pos, x, y, release_time, is_double_click=is_double_click)
 
     def _wait_clipboard_text(
         self,
@@ -1311,16 +1431,23 @@ class SelectionWatcher(QObject):
         x: int,
         y: int,
         release_time: float,
+        is_double_click: bool = False,
     ) -> None:
         # Yield briefly after mouse-up so (1) target app finalizes selection AND (2) if the user is
-        # immediately pressing Ctrl+C / Ctrl+V / typing, we abort BEFORE touching clipboard or keys!
-        if self._is_phys_ctrl_down_healed() or (release_time - self._last_phys_copy_time) < 0.25:
+        # immediately pressing Ctrl+C / Ctrl+V / typing / clicking again, we abort BEFORE touching anything!
+        if self._any_mouse_btn_down and not _any_mouse_button_down():
+            self._any_mouse_btn_down = False
+        if (
+            self._any_mouse_btn_down
+            or self._is_phys_ctrl_down_healed()
+            or (release_time - self._last_phys_copy_time) < 0.25
+        ):
             _log.info("skip pre_ctrl_active")
             return
 
         pre_wait_deadline = release_time + 0.15
         while True:
-            if seq != self._capture_seq or not self._enabled:
+            if seq != self._capture_seq or not self._enabled or self._any_mouse_btn_down:
                 return
             if self._is_phys_ctrl_down_healed() or self._last_phys_key_time >= release_time:
                 _log.info(
@@ -1348,6 +1475,17 @@ class SelectionWatcher(QObject):
             if cls_name in IGNORED_WINDOW_CLASSES or exe == "explorer.exe":
                 _log.info("skip ignored_window exe=%s cls=%s", exe, cls_name)
                 return
+            if self._skip_spreadsheets and (
+                _is_spreadsheet_window(hwnd, exe, x, y)
+                or (press_pos is not None and _is_spreadsheet_window(hwnd, exe, press_pos[0], press_pos[1]))
+            ):
+                _log.info(
+                    "skip spreadsheet_window exe=%s cls=%s is_dbl=%s",
+                    exe,
+                    cls_name,
+                    is_double_click,
+                )
+                return
             # Guard against sending Ctrl+C to a completely different foreground window (which may
             # still hold an older selection) if the dragged window never activated
             end_ok = self._point_matches_pid(x, y, fg_pid)
@@ -1367,6 +1505,7 @@ class SelectionWatcher(QObject):
             return (
                 seq != self._capture_seq
                 or not self._enabled
+                or self._any_mouse_btn_down
                 or self._phys_lctrl_down
                 or self._phys_rctrl_down
                 or self._last_phys_key_time >= release_time
@@ -1381,6 +1520,7 @@ class SelectionWatcher(QObject):
         restored = False
         empty_seq = -1
         sent = 0
+        slow_app = exe in SLOW_COPY_EXES
         try:
             if user_intervened() or self._is_phys_ctrl_down_healed():
                 _log.info("skip user_key_before_clip exe=%s cls=%s", exe, cls_name)
@@ -1401,19 +1541,21 @@ class SelectionWatcher(QObject):
             sent = _send_ctrl_c(
                 abort_check=user_intervened,
                 is_phys_lctrl_down=self._is_phys_lctrl_down,
+                slow_app=slow_app,
             )
             changed = bool(sent) and self._wait_clipboard_text(
                 empty_seq, seq, max_wait_s=0.26, abort_check=user_intervened
             )
             method = "ctrl_c_1"
 
-            if not changed and not user_intervened() and exe in SLOW_COPY_EXES:
+            if not changed and not user_intervened() and slow_app:
                 # Only retry once for slow Office/WPS apps so blank drags don't hold clipboard long
                 time.sleep(0.05)
                 if not user_intervened():
                     sent = _send_ctrl_c(
                         abort_check=user_intervened,
                         is_phys_lctrl_down=self._is_phys_lctrl_down,
+                        slow_app=True,
                     )
                     changed = bool(sent) and self._wait_clipboard_text(
                         empty_seq, seq, max_wait_s=0.22, abort_check=user_intervened
