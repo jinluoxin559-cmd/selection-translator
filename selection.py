@@ -346,6 +346,13 @@ _GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 _GetAncestor.restype = wintypes.HWND
 
 
+# Windows built-in instant-close screenshot overlays (no persistent toolbar/highlight box)
+_INSTANT_SCREENSHOT_EXES = {
+    "screenclippinghost.exe",
+    "snippingtool.exe",
+}
+
+
 def _is_screenshot_hwnd(hwnd: int) -> bool:
     if not hwnd:
         return False
@@ -357,6 +364,26 @@ def _is_screenshot_hwnd(hwnd: int) -> bool:
             return False
         if _is_fullscreen_topmost_overlay(hwnd):
             return True
+    except Exception:
+        pass
+    return False
+
+
+def is_interactive_screenshot_overlay(x: Optional[int] = None, y: Optional[int] = None) -> bool:
+    """True when an interactive screenshot overlay with persistent highlight box/toolbar is active
+    (WeChat / WXWork / Snipaste / QQ / PixPin / etc.), excluding instant-close Win+Shift+S."""
+    try:
+        fg = win32gui.GetForegroundWindow()
+        if _is_screenshot_hwnd(fg) and _get_hwnd_exe_name(fg) not in _INSTANT_SCREENSHOT_EXES:
+            return True
+        if x is not None and y is not None:
+            pt_hwnd = win32gui.WindowFromPoint((int(x), int(y)))
+            if pt_hwnd:
+                root = int(_GetAncestor(pt_hwnd, _GA_ROOT)) or pt_hwnd
+                for cand in (root, pt_hwnd):
+                    if cand and cand != fg and _is_screenshot_hwnd(cand):
+                        if _get_hwnd_exe_name(cand) not in _INSTANT_SCREENSHOT_EXES:
+                            return True
     except Exception:
         pass
     return False
@@ -582,6 +609,19 @@ _CF_EXCLUDE_MONITOR = win32clipboard.RegisterClipboardFormat(
 _CF_CAN_INCLUDE_HISTORY = win32clipboard.RegisterClipboardFormat("CanIncludeInClipboardHistory")
 _CF_CAN_UPLOAD_CLOUD = win32clipboard.RegisterClipboardFormat("CanUploadToCloudClipboard")
 _DWORD_ZERO = struct.pack("<I", 0)
+_LAST_RESTORE_CLIP_SEQ: int = -1
+
+
+def is_clipboard_excluded_from_monitor() -> bool:
+    """Lock-free check: True when clipboard was tagged by our own _restore_clipboard() or a privacy app."""
+    try:
+        return bool(_CF_EXCLUDE_MONITOR and _user32.IsClipboardFormatAvailable(_CF_EXCLUDE_MONITOR))
+    except Exception:
+        return False
+
+
+def get_last_internal_restore_seq() -> int:
+    return _LAST_RESTORE_CLIP_SEQ
 
 
 def clipboard_has_image_format() -> bool:
@@ -808,6 +848,7 @@ def _restore_clipboard(
         if not _user32.OpenClipboard(None):
             time.sleep(delay)
             continue
+        restored_ok = False
         try:
             if abort_check and abort_check():
                 return False
@@ -824,11 +865,16 @@ def _restore_clipboard(
             elif snap.dib is not None:
                 _set_raw_clipboard_bytes_unlocked(win32con.CF_DIB, snap.dib)
             _mark_restore_invisible_to_history_unlocked()
-            return True
+            restored_ok = True
         except Exception:
             time.sleep(delay)
         finally:
             _user32.CloseClipboard()
+        if restored_ok:
+            # Record AFTER CloseClipboard() because Windows synthesizes CF_BITMAP/CF_DIBV5 on close
+            global _LAST_RESTORE_CLIP_SEQ
+            _LAST_RESTORE_CLIP_SEQ = int(_GetClipboardSequenceNumber())
+            return True
     return False
 
 
@@ -926,6 +972,10 @@ class SelectionWatcher(QObject):
 
     def is_internal_clipboard_busy(self) -> bool:
         return time.monotonic() < self._suppress_clip_watch_until
+
+    @property
+    def last_internal_clip_seq(self) -> int:
+        return _LAST_RESTORE_CLIP_SEQ
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = enabled
@@ -1444,6 +1494,6 @@ class SelectionWatcher(QObject):
                         expected_seq=exp_seq,
                         abort_check=user_copied,
                     )
-            self._suppress_clip_watch_until = max(self._suppress_clip_watch_until, time.monotonic() + 0.35)
+            self._suppress_clip_watch_until = time.monotonic() + 0.25
             self._capture_lock.release()
 

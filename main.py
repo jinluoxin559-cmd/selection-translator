@@ -22,6 +22,8 @@ from selection import (
     clipboard_has_image_format,
     get_clipboard_content,
     grab_rect_png,
+    is_clipboard_excluded_from_monitor,
+    is_interactive_screenshot_overlay,
     is_screenshot_tool_foreground,
     send_escape,
 )
@@ -116,6 +118,8 @@ class TranslatorApp:
         self._last_image_seq: int = -1
         self._last_clip_seq: int = int(_GetClipboardSequenceNumber())
         self._icon_shown_at: float = 0.0
+        self._region_session_active: bool = False
+        self._suppress_post_region_clip_until: float = 0.0
         self._pending_update: Optional[UpdateInfo] = None
         self._tray_msg_action: str = ""
 
@@ -265,20 +269,64 @@ class TranslatorApp:
         self._icon_shown_at = time.monotonic()
         self._floating_icon.show_near_cursor(text, auto_hide_ms=self._config.auto_hide_icon_ms, is_rich=is_rich)
 
+    def _refresh_region_session_state(self, x: Optional[int] = None, y: Optional[int] = None) -> None:
+        """Track interactive screenshot highlight-box lifecycle so saving/copying a screenshot
+        never pops up a duplicate '图译' icon after the highlight box has already disappeared."""
+        now = time.monotonic()
+        if is_interactive_screenshot_overlay(x, y):
+            self._region_session_active = True
+            self._suppress_post_region_clip_until = max(self._suppress_post_region_clip_until, now + 3.0)
+            return
+        if self._region_session_active or now < self._suppress_post_region_clip_until:
+            try:
+                fg = win32gui.GetForegroundWindow()
+                # Keep suppressing while a Windows Save File Dialog (#32770) launched from screenshot toolbar is open
+                if fg and win32gui.GetClassName(fg) == "#32770":
+                    self._suppress_post_region_clip_until = max(self._suppress_post_region_clip_until, now + 3.0)
+                    return
+            except Exception:
+                pass
+            if self._region_session_active:
+                self._region_session_active = False
+                self._suppress_post_region_clip_until = max(self._suppress_post_region_clip_until, now + 3.0)
+
+    def _is_post_region_clip_suppressed(self) -> bool:
+        self._refresh_region_session_state()
+        return self._region_session_active or (time.monotonic() < self._suppress_post_region_clip_until)
+
     def _poll_clipboard_sequence(self) -> None:
         if not self._config.screenshot_watch_enabled:
             return
+        self._refresh_region_session_state()
         if self._watcher.is_internal_clipboard_busy():
             return
         seq = int(_GetClipboardSequenceNumber())
-        if seq != self._last_clip_seq:
-            self._last_clip_seq = seq
-            self._schedule_clipboard_check()
+        if seq == self._last_clip_seq:
+            return
+        self._last_clip_seq = seq
+        # Never treat our own _restore_clipboard() or monitor-excluded writes as a brand-new screenshot
+        if seq == self._watcher.last_internal_clip_seq or is_clipboard_excluded_from_monitor():
+            return
+        # If user just saved/copied from an interactive screenshot highlight box, suppress duplicate '图译'
+        if self._is_post_region_clip_suppressed():
+            self._last_image_seq = seq
+            _log.info("skip_post_region_clipboard_image seq=%d", seq)
+            return
+        self._schedule_clipboard_check()
 
     def _schedule_clipboard_check(self) -> None:
         if not self._config.screenshot_watch_enabled:
             return
         if self._watcher.is_internal_clipboard_busy():
+            return
+        seq = int(_GetClipboardSequenceNumber())
+        if seq == self._watcher.last_internal_clip_seq or is_clipboard_excluded_from_monitor():
+            self._last_clip_seq = seq
+            return
+        if self._is_post_region_clip_suppressed():
+            self._last_clip_seq = seq
+            self._last_image_seq = seq
+            _log.info("skip_post_region_clipboard_image seq=%d", seq)
             return
         QTimer.singleShot(120, self._check_clipboard_image)
 
@@ -310,10 +358,18 @@ class TranslatorApp:
             return
         if self._watcher.is_internal_clipboard_busy():
             return
+        cur_seq = int(_GetClipboardSequenceNumber())
+        if cur_seq == self._watcher.last_internal_clip_seq or is_clipboard_excluded_from_monitor():
+            self._last_clip_seq = cur_seq
+            return
+        if self._is_post_region_clip_suppressed():
+            self._last_clip_seq = cur_seq
+            self._last_image_seq = cur_seq
+            _log.info("skip_post_region_clipboard_image seq=%d", cur_seq)
+            return
         png = self._read_clipboard_png()
         if not png:
             return
-        cur_seq = int(_GetClipboardSequenceNumber())
         img_hash = hashlib.md5(png).hexdigest()
         if cur_seq == self._last_image_seq:
             return
@@ -328,12 +384,15 @@ class TranslatorApp:
             auto_hide_ms=max(self._config.auto_hide_icon_ms, 5500),
         )
 
-    def _on_outside_mouse_down(self, _x: int, _y: int) -> None:
+    def _on_outside_mouse_down(self, x: int, y: int) -> None:
         # Don't dismiss popup if user is interacting with a Qt dropdown menu (e.g. language selector)
         if QApplication.activePopupWidget() is not None:
             return
+        # Record if the click lands on an active interactive screenshot overlay (e.g. Copy/Save/✓ button)
+        # BEFORE the overlay processes mouse-up and writes to clipboard.
+        self._refresh_region_session_state(x, y)
         if self._floating_icon.isVisible():
-            if self._floating_icon.current_mode == "text":
+            if self._floating_icon.current_mode in ("text", "region"):
                 self._floating_icon.clear_and_hide()
             elif time.monotonic() - self._icon_shown_at > 0.35:
                 self._floating_icon.clear_and_hide()
@@ -344,10 +403,11 @@ class TranslatorApp:
         self._popup.translate_text(text, anchor=anchor, is_rich=is_rich)
 
     def _on_screenshot_region_selected(
-        self, left: int, top: int, right: int, bottom: int, _x: int, _y: int
+        self, left: int, top: int, right: int, bottom: int, x: int, y: int
     ) -> None:
         if not self._config.screenshot_watch_enabled:
             return
+        self._refresh_region_session_state(x, y)
         self._icon_shown_at = time.monotonic()
         _log.info("show_region_icon rect=(%d,%d,%d,%d)", left, top, right, bottom)
         self._floating_icon.show_region_near_cursor(
@@ -363,6 +423,8 @@ class TranslatorApp:
     ) -> None:
         _log.info("region_icon_clicked rect=(%d,%d,%d,%d)", left, top, right, bottom)
         self._watcher.reset_active_shot_rect()
+        self._region_session_active = False
+        self._suppress_post_region_clip_until = time.monotonic() + 2.0
         cx, cy = (left + right) // 2, (top + bottom) // 2
         if is_screenshot_tool_foreground(cx, cy):
             send_escape()

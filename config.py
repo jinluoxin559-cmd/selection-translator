@@ -9,10 +9,13 @@ from pathlib import Path
 from typing import Dict, Tuple
 
 APP_NAME = "划词 & 截图翻译"
-APP_VERSION = "1.1.0"
-APP_BUILD_DATE = "2026-12-30"
+APP_VERSION = "1.1.1"
+APP_BUILD_DATE = "2026-12-31"
 DEFAULT_UPDATE_SOURCE = "https://github.com/jinluoxin559-cmd/selection-translator"
 APP_CHANGELOG = (
+    "v1.1.1 (2026-12-31)\n"
+    "• 修复剪贴板已有旧截图时，在输入框/空白处双击或拖拽会误弹出「图译」的问题\n"
+    "• 修复截图工具点击保存/复制关闭高亮框后，仍二次弹出「图译」的问题\n\n"
     "v1.1.0 (2026-12-30)\n"
     "• 修复划词翻译偶发误译上次剪贴板内容的问题（原子隔离 + 历史隐身标记）\n"
     "• 修复划词后快速按 Ctrl+C / Ctrl+V 快捷键偶发失效的问题（物理键盘感知让路）\n"
